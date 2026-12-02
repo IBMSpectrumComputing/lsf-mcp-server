@@ -14,10 +14,11 @@
 
 """Authentication management for LSF REST API."""
 
+import asyncio
 import logging
 from typing import Dict, Optional
-from .lsf_client import LSFClient
 
+from .lsf_client import LSFClient
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ class AuthManager:
         self.username = username
         self.password = password
         self.session_info: Optional[Dict] = None
+        self._login_lock = asyncio.Lock()
         
     async def login(self) -> Dict:
         """
@@ -117,8 +119,9 @@ class AuthManager:
         This method can be called before making API requests to ensure
         the session is still valid.
         """
-        if not self.session_info:
-            await self.login()
+        async with self._login_lock:
+            if not self.session_info:
+                await self.login()
             
     def is_authenticated(self) -> bool:
         """Check if currently authenticated."""

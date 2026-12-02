@@ -19,16 +19,17 @@ import json
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from .lsf_client import LSFClient
 from .auth import AuthManager
-from .tools import JobTools, ClusterTools, FileTools
-
+from .lsf_client import LSFClient
+from .tools import ClusterTools, FileTools, JobTools
 
 # Configure logging
 logging.basicConfig(
@@ -39,34 +40,118 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _unique_cluster_aliases(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate JSON keys before one alias can overwrite another."""
+    aliases = dict(pairs)
+    if len(aliases) != len(pairs):
+        raise ValueError("Duplicate cluster alias")
+    return aliases
+
+
+def _cluster_urls(legacy_url: str | None) -> dict[str, str]:
+    """Read configured aliases, using the file as the full cluster list when set."""
+    filename = os.getenv("LSF_CLUSTERS_FILE")
+    source = "LSF_CLUSTERS_FILE" if filename else "LSF_SERVER_URLS"
+    if filename:
+        try:
+            raw = Path(filename).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Cannot read LSF_CLUSTERS_FILE: {filename}") from exc
+    else:
+        raw = os.getenv("LSF_SERVER_URLS")
+    if raw is None:
+        return {"default": legacy_url} if legacy_url else {}
+
+    message = f"{source} must define a non-empty JSON object with unique aliases and HTTP(S) URLs"
+    try:
+        urls = json.loads(raw, object_pairs_hook=_unique_cluster_aliases)
+        if not isinstance(urls, dict) or not urls:
+            raise ValueError(message)
+        for alias, url in urls.items():
+            if not alias or alias.strip() != alias or not isinstance(url, str):
+                raise ValueError(message)
+            parts = urlsplit(url)
+            if (
+                parts.scheme not in {"http", "https"}
+                or not parts.hostname
+                or parts.port == 0
+                or parts.username is not None
+                or parts.query
+                or parts.fragment
+                or any(char.isspace() for char in url)
+            ):
+                raise ValueError(message)
+    except ValueError:
+        raise ValueError(message) from None
+
+    if (
+        not filename
+        and legacy_url
+        and legacy_url.rstrip("/") not in {url.rstrip("/") for url in urls.values()}
+    ):
+        if "default" in urls:
+            raise ValueError("Cluster alias 'default' is reserved for the existing LSF_SERVER_URL")
+        urls = {"default": legacy_url, **urls}
+    return urls
+
+
+class _ClusterConnection:
+    """Keep the HTTP client, session, and tool handlers for one LWS endpoint."""
+
+    def __init__(self, url: str, username: str, password: str, ca_cert: str | None):
+        self.client = LSFClient(url, ca_cert=ca_cert)
+        self.auth = AuthManager(self.client, username, password)
+        self.job_tools = JobTools(self.client, self.auth)
+        self.cluster_tools = ClusterTools(self.client, self.auth)
+        self.file_tools = FileTools(self.client, self.auth)
+
+    async def close(self) -> None:
+        try:
+            if self.auth.is_authenticated():
+                await self.auth.logout()
+        finally:
+            await self.client.close()
+
+
 class LSFMCPServer:
     """MCP Server for LSF operations."""
 
     def __init__(self):
         """Initialize the LSF MCP server."""
-        # Get configuration from environment
-        self.lsf_url = os.getenv('LSF_SERVER_URL')
-        self.lsf_username = os.getenv('LSF_USERNAME')
-        self.lsf_password = os.getenv('LSF_PASSWORD')
-        self.lsf_ca_cert = os.getenv('LSF_CA_CERT')
-
-        if not all([self.lsf_url, self.lsf_username, self.lsf_password]):
+        urls = _cluster_urls(os.getenv("LSF_SERVER_URL"))
+        username = os.getenv("LSF_USERNAME")
+        password = os.getenv("LSF_PASSWORD")
+        ca_cert = os.getenv("LSF_CA_CERT")
+        if not urls or not username or not password:
             raise ValueError(
                 "Missing required environment variables: "
-                "LSF_SERVER_URL, LSF_USERNAME, LSF_PASSWORD"
+                "set LSF_CLUSTERS_FILE, LSF_SERVER_URLS, or LSF_SERVER_URL. "
+                "Also set LSF_USERNAME and LSF_PASSWORD."
             )
 
-        # Initialize LSF client and auth
-        self.client = LSFClient(self.lsf_url, ca_cert=self.lsf_ca_cert)
-        self.auth = AuthManager(self.client, self.lsf_username, self.lsf_password)
-
-        # Initialize tool handlers
-        self.job_tools = JobTools(self.client, self.auth)
-        self.cluster_tools = ClusterTools(self.client, self.auth)
-        self.file_tools = FileTools(self.client, self.auth)
+        self._clusters = {
+            alias: _ClusterConnection(url, username, password, ca_cert)
+            for alias, url in urls.items()
+        }
 
         # Build the tool list once
         self._tools = self._build_tool_list()
+        cluster_property = {
+            "type": "string",
+            "enum": list(self._clusters),
+            "description": "Target LSF cluster alias. Use list_clusters to discover aliases.",
+        }
+        for tool in self._tools:
+            tool.input_schema["properties"]["cluster"] = cluster_property
+            if len(self._clusters) > 1:
+                tool.input_schema.setdefault("required", []).append("cluster")
+        self._tools.append(
+            types.Tool(
+                name="list_clusters",
+                description="List the configured cluster aliases without contacting LWS.",
+                input_schema={"type": "object", "properties": {}},
+            )
+        )
 
         # Create server with mcp 2.x constructor-based handler registration
         self.server = Server(
@@ -322,34 +407,38 @@ class LSFMCPServer:
         name = params.name
         arguments: dict[str, Any] = dict(params.arguments) if params.arguments else {}
         try:
-            if name == "submit_job":
-                result = await self.job_tools.submit_job(**arguments)
-            elif name == "query_jobs":
-                result = await self.job_tools.query_jobs(**arguments)
-            elif name == "kill_job":
-                result = await self.job_tools.kill_job(**arguments)
-            elif name == "list_hosts":
-                result = await self.cluster_tools.list_hosts(**arguments)
-            elif name == "list_queues":
-                result = await self.cluster_tools.list_queues(**arguments)
-            elif name == "check_load":
-                result = await self.cluster_tools.check_load(**arguments)
-            elif name == "list_host_info":
-                result = await self.cluster_tools.list_host_info(**arguments)
-            elif name == "get_cluster_id":
-                result = await self.cluster_tools.get_cluster_id()
-            elif name == "get_cluster_info":
-                result = await self.cluster_tools.get_cluster_info()
-            elif name == "upload_file":
-                result = await self.file_tools.upload_file(**arguments)
-            elif name == "download_file":
-                result = await self.file_tools.download_file(**arguments)
-            elif name == "list_files":
-                result = await self.file_tools.list_files(**arguments)
-            elif name == "delete_file":
-                result = await self.file_tools.delete_file(**arguments)
+            if name == "list_clusters":
+                result = {"success": True, "clusters": list(self._clusters)}
             else:
-                raise ValueError(f"Unknown tool: {name}")
+                if "cluster" not in arguments and len(self._clusters) == 1:
+                    arguments["cluster"] = next(iter(self._clusters))
+                alias = arguments.pop("cluster", None)
+                if not isinstance(alias, str) or alias not in self._clusters:
+                    choices = ", ".join(self._clusters)
+                    raise ValueError(
+                        f"Specify a configured cluster alias. Available clusters: {choices}"
+                    )
+                cluster = self._clusters[alias]
+                handlers = {
+                    "submit_job": cluster.job_tools.submit_job,
+                    "query_jobs": cluster.job_tools.query_jobs,
+                    "kill_job": cluster.job_tools.kill_job,
+                    "list_hosts": cluster.cluster_tools.list_hosts,
+                    "list_queues": cluster.cluster_tools.list_queues,
+                    "check_load": cluster.cluster_tools.check_load,
+                    "list_host_info": cluster.cluster_tools.list_host_info,
+                    "get_cluster_id": cluster.cluster_tools.get_cluster_id,
+                    "get_cluster_info": cluster.cluster_tools.get_cluster_info,
+                    "upload_file": cluster.file_tools.upload_file,
+                    "download_file": cluster.file_tools.download_file,
+                    "list_files": cluster.file_tools.list_files,
+                    "delete_file": cluster.file_tools.delete_file,
+                }
+                if name not in handlers:
+                    raise ValueError(f"Unknown tool: {name}")
+                if name in {"get_cluster_id", "get_cluster_info"}:
+                    arguments.clear()
+                result = await handlers[name](**arguments)
 
             result_text = json.dumps(result, indent=2)
             return types.CallToolResult(
@@ -367,8 +456,7 @@ class LSFMCPServer:
     async def run(self):
         """Run the MCP server."""
         logger.info("Starting LSF MCP Server")
-        logger.info(f"LSF Server URL: {self.lsf_url}")
-        logger.info(f"LSF Username: {self.lsf_username}")
+        logger.info("Configured clusters: %s", ", ".join(self._clusters))
 
         try:
             # Don't authenticate immediately - let ensure_authenticated() handle it
@@ -388,14 +476,12 @@ class LSFMCPServer:
             logger.error(f"Server error: {str(e)}")
             raise
         finally:
-            # Cleanup
-            try:
-                if self.auth.is_authenticated():
-                    await self.auth.logout()
-                await self.client.close()
-                logger.info("LSF MCP Server shutdown complete")
-            except Exception as e:
-                logger.error(f"Error during cleanup: {str(e)}")
+            for alias, cluster in self._clusters.items():
+                try:
+                    await cluster.close()
+                except Exception as e:
+                    logger.error("Error during cleanup for cluster %s: %s", alias, e)
+            logger.info("LSF MCP Server shutdown complete")
 
 
 def main():
