@@ -101,9 +101,35 @@ Most MCP clients use a similar JSON configuration format:
 - `command`: **Absolute path** to the Python binary in your virtual environment
 - `args`: Module execution argument (`-m lsf_mcp_server.server`)
 - `env`: Environment variables for LSF connection
-  - `LSF_SERVER_URL`: Your LSF REST API server URL
+  - `LSF_SERVER_URL`: Your LSF REST API server URL for a single cluster
+  - `LSF_CLUSTERS_FILE`: Optional path to a JSON file mapping aliases to LSF REST API server URLs
+  - `LSF_SERVER_URLS`: Optional inline JSON map for setups without a cluster file
   - `LSF_USERNAME`: Your LSF username
   - `LSF_PASSWORD`: Your LSF password
+
+### Multiple clusters
+
+One stdio MCP server can connect to multiple LWS endpoints. Create a JSON file
+such as `lsf-clusters.json` and set `LSF_CLUSTERS_FILE` to its absolute path
+in the MCP process environment.
+
+```json
+{
+  "prod": "https://prod.example.com:8443",
+  "dev": "https://dev.example.com:8443"
+}
+```
+
+The server uses the same `LSF_USERNAME`, `LSF_PASSWORD`, and optional
+`LSF_CA_CERT` for all endpoints and authenticates separately with each one.
+Restart the MCP server after editing the file. When `LSF_CLUSTERS_FILE` is set,
+the file supplies the full cluster list. Without a file, an inline
+`LSF_SERVER_URLS` map can extend `LSF_SERVER_URL`, which appears as `default`
+unless its URL is already included under an alias.
+
+Use `list_clusters` to discover aliases. With multiple clusters configured,
+each other tool requires a `cluster` alias. For example, ask your MCP client
+to list queues on `dev`. With one configured cluster, tools can omit the alias.
 
 ### Client-Specific Setup
 
